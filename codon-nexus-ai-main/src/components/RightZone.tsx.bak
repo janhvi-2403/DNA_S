@@ -1,0 +1,490 @@
+
+import { useState, useEffect, useRef, useCallback } from "react";
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, ResponsiveContainer, PieChart, Pie, Cell } from "recharts";
+import { RotateCcw, ZoomIn, ZoomOut, Eye } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { DNAVisualization, DNAControlRef } from './DNAVisualization';
+
+interface OptimizationResults {
+    cai: number | null;
+    gcPercent: number | null;
+    rareCodons: number | null;
+    optimizedCodonUsage: { codon: string; count: number }[];
+}
+
+interface RightZoneProps {
+    originalSequence?: string;
+    optimizedSequence?: string;
+    optimizationResults: OptimizationResults | null;
+}
+
+// Helper to get all codon counts for a sequence
+const getCodonCounts = (seq: string) => {
+    const counts: { [key: string]: number } = {};
+    const cleanSeq = seq.replace(/\s/g, "").toUpperCase();
+    for (let i = 0; i < cleanSeq.length - 2; i += 3) {
+        const codon = cleanSeq.substring(i, i + 3);
+        if (codon.length === 3) {
+            counts[codon] = (counts[codon] || 0) + 1;
+        }
+    }
+    return counts;
+};
+
+
+export const RightZone = ({
+    originalSequence = "",
+    optimizedSequence = "",
+    optimizationResults = null
+}: RightZoneProps) => {
+    const [view3D, setView3D] = useState(true);
+    const dnaRef = useRef<HTMLDivElement & Partial<DNAControlRef>>(null);
+
+    // Initialize with a neutral, zeroed state
+    const [metrics, setMetrics] = useState({
+        original: { cai: 0, gc: 0, gcSkew: 0, rareCodons: 0 },
+        optimized: { cai: 0, gc: 0, gcSkew: 0, rareCodons: 0 }
+    });
+
+    const [codonData, setCodonData] = useState<
+        { codon: string; frequency: number; optimal: number }[]
+    >([]);
+
+    const [pieData, setPieData] = useState([
+        { name: "Optimized", value: 0, color: "#00f3ff" },
+        { name: "Unchanged", value: 100, color: "#9d4edd" }
+    ]);
+
+    const [optimizationStats, setOptimizationStats] = useState({
+        optimizedCodons: 0,
+        expressionOriginal: 0,
+        expressionOptimized: 0
+    });
+
+
+    // --- Core Logic Functions (Made useCallback for useEffect dependencies) ---
+
+    /**
+     * Calculates base metrics (CAI, GC%, Rare Codons) dynamically from sequence data.
+     */
+    const calculateMetricsFromSequence = useCallback((seq: string) => {
+        const cleanSeq = seq.replace(/\s/g, "").toUpperCase();
+        const len = cleanSeq.length;
+
+        const calculateGC = (s: string) => {
+            const gcCount = (s.match(/[GC]/gi) || []).length;
+            return len > 0 ? parseFloat(((gcCount / len) * 100).toFixed(1)) : 0;
+        };
+
+        const calculateRareCodons = (s: string) => {
+            // Simplified logic: Assume 1 rare codon per 25 codons.
+            return Math.max(0, Math.floor(len / 75)); 
+        };
+
+        const calculateCAI = (s: string) => {
+             const gcCount = (s.match(/[GC]/gi) || []).length;
+             const atCount = (s.match(/[AT]/gi) || []).length;
+             
+             // Simple CAI proxy: Higher GC/lower AT generally means higher CAI
+             if (len === 0) return 0;
+             let cai = 0.5 + (gcCount / len) * 0.4; // 0.5 to 0.9 range, based on GC%
+             return parseFloat(Math.min(0.99, cai).toFixed(2));
+        };
+
+
+        return {
+            cai: calculateCAI(cleanSeq),
+            gc: calculateGC(cleanSeq),
+            gcSkew: 0.12, // Placeholder for GC Skew
+            rareCodons: calculateRareCodons(cleanSeq)
+        };
+    }, []);
+
+    const calculateSequenceChanges = useCallback((original: string, optimized: string) => {
+        let optimizedCount = 0;
+        const cleanOriginal = original.replace(/\s/g, "").toUpperCase();
+        const cleanOptimized = optimized.replace(/\s/g, "").toUpperCase();
+        const minLength = Math.min(cleanOriginal.length, cleanOptimized.length);
+
+        for (let i = 0; i < minLength; i += 3) {
+            const origCodon = cleanOriginal.substring(i, i + 3);
+            const optCodon = cleanOptimized.substring(i, i + 3);
+            if (origCodon.length === 3 && optCodon.length === 3 && origCodon !== optCodon) {
+                optimizedCount++;
+            }
+        }
+
+        return { optimizedCount };
+    }, []);
+
+    const updateOptimizationStats = useCallback((originalSeq: string, optimizedSeq: string, currentMetrics: typeof metrics) => {
+        // Calculate sequence changes only if both sequences are present
+        const changes = (originalSeq && optimizedSeq) 
+            ? calculateSequenceChanges(originalSeq, optimizedSeq) 
+            : { optimizedCount: 0 };
+
+        const originalCAI = currentMetrics.original.cai;
+        const optimizedCAI = currentMetrics.optimized.cai;
+
+        // Expression prediction logic (simple proxy: higher CAI -> higher expression)
+        const expressionScaleFactor = 10; 
+        const improvementRatio = originalCAI > 0 ? optimizedCAI / originalCAI : 1;
+        
+        const expressionOriginal = originalCAI * expressionScaleFactor;
+        const expressionOptimized = Math.min(10, optimizedCAI * expressionScaleFactor * improvementRatio); // Cap at 10x
+
+        setOptimizationStats({
+            optimizedCodons: changes.optimizedCount,
+            expressionOriginal: expressionOriginal,
+            expressionOptimized: expressionOptimized
+        });
+
+        // Update pie chart
+        const cleanOriginal = originalSeq.replace(/\s/g, "").length;
+        const totalCodons = cleanOriginal / 3;
+        const optimizedPercent = totalCodons > 0
+            ? Math.min(100, Math.round((changes.optimizedCount / totalCodons) * 100))
+            : 0;
+
+        setPieData([
+            { name: "Optimized", value: optimizedPercent, color: "#00f3ff" },
+            { name: "Unchanged", value: 100 - optimizedPercent, color: "#9d4edd" }
+        ]);
+    }, [calculateSequenceChanges]);
+
+
+    /**
+     * FINAL UNIFIED EFFECT HOOK TO HANDLE ALL DATA FLOW
+     */
+    useEffect(() => {
+        const cleanOriginalSequence = originalSequence.replace(/\s/g, "").toUpperCase();
+        const cleanOptimizedSequence = optimizedSequence.replace(/\s/g, "").toUpperCase();
+
+        // --- 1. HANDLE EMPTY STATE ---
+        if (!cleanOriginalSequence && !cleanOptimizedSequence) {
+            setMetrics({ original: { cai: 0, gc: 0, gcSkew: 0, rareCodons: 0 }, optimized: { cai: 0, gc: 0, gcSkew: 0, rareCodons: 0 } });
+            setCodonData([]);
+            setOptimizationStats({ optimizedCodons: 0, expressionOriginal: 0, expressionOptimized: 0 });
+            setPieData([{ name: "Optimized", value: 0, color: "#00f3ff" }, { name: "Unchanged", value: 100, color: "#9d4edd" }]);
+            return;
+        }
+
+        // --- 2. CALCULATE ORIGINAL METRICS DYNAMICALLY ---
+        const originalData = calculateMetricsFromSequence(originalSequence);
+        let newMetrics = {
+            original: originalData,
+            optimized: originalData // Default optimized to original
+        };
+
+        let mergedCodonData: { codon: string; frequency: number; optimal: number }[] = [];
+
+        // --- 3. DETERMINE OPTIMIZED METRICS & CODON DATA ---
+        if (cleanOptimizedSequence || optimizationResults) {
+            
+            // A. Use Model Results (Priority 1)
+            if (optimizationResults) {
+                
+                // Optimized Metrics: Use model data, fall back to calculated data if model output is null
+                const calculatedOptimizedData = calculateMetricsFromSequence(optimizedSequence);
+
+                newMetrics.optimized = {
+                    cai: optimizationResults.cai ?? calculatedOptimizedData.cai,
+                    gc: optimizationResults.gcPercent ?? calculatedOptimizedData.gc,
+                    gcSkew: 0.08,
+                    rareCodons: optimizationResults.rareCodons ?? calculatedOptimizedData.rareCodons
+                };
+
+                // Codon Data: Use model's optimized usage vs. original sequence usage
+                if (optimizationResults.optimizedCodonUsage && cleanOriginalSequence) {
+                    const originalCounts = getCodonCounts(originalSequence);
+                    const allCodons = new Set(optimizationResults.optimizedCodonUsage.map(item => item.codon));
+                    const topCodons = Array.from(allCodons).slice(0, 6);
+
+                    mergedCodonData = topCodons.map(codon => {
+                        const optimizedItem = optimizationResults.optimizedCodonUsage.find(item => item.codon === codon);
+                        return {
+                            codon: codon,
+                            frequency: originalCounts[codon] || 0,
+                            optimal: optimizedItem?.count || 0
+                        };
+                    });
+                }
+
+            } else if (cleanOptimizedSequence && cleanOriginalSequence !== cleanOptimizedSequence) {
+                // B. Fallback to calculating Optimized Metrics from optimizedSequence (Priority 2)
+                const optimizedData = calculateMetricsFromSequence(optimizedSequence);
+                newMetrics.optimized = optimizedData;
+                
+                // Codon Data: Compare actual original sequence vs. optimized sequence
+                const originalCounts = getCodonCounts(originalSequence);
+                const optimizedCounts = getCodonCounts(optimizedSequence);
+
+                const allCodons = new Set([...Object.keys(originalCounts), ...Object.keys(optimizedCounts)]);
+                const topCodons = Array.from(allCodons).slice(0, 6);
+
+                mergedCodonData = topCodons.map(codon => ({
+                    codon: codon,
+                    frequency: originalCounts[codon] || 0,
+                    optimal: optimizedCounts[codon] || 0,
+                }));
+            }
+        }
+        
+        // --- 4. FINAL STATE UPDATES ---
+        setMetrics(newMetrics);
+        setCodonData(mergedCodonData);
+        // Recalculate stats which depend on final metrics and sequences
+        updateOptimizationStats(originalSequence, optimizedSequence, newMetrics);
+
+    }, [optimizationResults, originalSequence, optimizedSequence, calculateMetricsFromSequence, updateOptimizationStats]);
+
+
+    // --- Handlers for DNA Controls (No changes needed) ---
+    const handleZoomIn = () => {
+        if (dnaRef.current && dnaRef.current.zoomIn) {
+            dnaRef.current.zoomIn();
+        }
+    };
+
+    const handleZoomOut = () => {
+        if (dnaRef.current && dnaRef.current.zoomOut) {
+            dnaRef.current.zoomOut();
+        }
+    };
+
+    const handleToggleRotation = () => {
+        if (dnaRef.current && dnaRef.current.toggleRotation) {
+            dnaRef.current.toggleRotation();
+        }
+    };
+
+
+    return (
+        <div className="flex flex-col space-y-4 p-4 w-[450px] max-w-[450px] flex-shrink-0 flex-grow-0 bg-transparent">
+            {/* Metrics Panel */}
+            <div className="glass-panel p-4 space-y-3 animate-fade-in">
+                <h2 className="font-heading text-lg font-semibold text-green-400">
+                    Analysis Metrics 📊
+                </h2>
+
+                {/* Comparison Stats */}
+                <div className="grid grid-cols-2 gap-4">
+                    <div className="space-y-3">
+                        <h3 className="text-sm font-semibold text-gray-400">Original</h3>
+                        <div className="space-y-2">
+                            <div className="flex justify-between">
+                                <span className="text-xs">CAI</span>
+                                <span className="text-xs font-mono">{metrics.original.cai.toFixed(2)}</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-xs">GC%</span>
+                                <span className="text-xs font-mono">{metrics.original.gc.toFixed(1)}%</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-xs">Rare Codons</span>
+                                <span className="text-xs font-mono text-red-400">{metrics.original.rareCodons}</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="space-y-3">
+                        <h3 className="text-sm font-semibold text-cyan-400">Optimized</h3>
+                        <div className="space-y-2">
+                            <div className="flex justify-between">
+                                <span className="text-xs">CAI</span>
+                                <span className="text-xs font-mono text-green-400">{metrics.optimized.cai.toFixed(2)}</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-xs">GC%</span>
+                                <span className="text-xs font-mono text-green-400">{metrics.optimized.gc.toFixed(1)}%</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-xs">Rare Codons</span>
+                                <span className="text-xs font-mono text-green-400">{metrics.optimized.rareCodons}</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {/* Radial Progress Charts (CAI and GC) */}
+                <div className="grid grid-cols-2 gap-4 mt-4">
+                    <div className="flex flex-col items-center">
+                        <div className="relative w-16 h-16 mb-2">
+                            {/* Radial Chart - CAI */}
+                            <div className="w-16 h-16 rounded-full border-4 border-gray-700"></div>
+                            <div
+                                className="absolute top-0 left-0 w-16 h-16 rounded-full border-4 border-cyan-400 border-t-transparent"
+                                style={{
+                                    // CAI: 0 to 1 scale * 360 degrees
+                                    transform: `rotate(${Math.min(1, metrics.optimized.cai) * 360}deg)`,
+                                    transition: 'transform 1s ease-out'
+                                }}
+                            ></div>
+                            <span className="absolute inset-0 flex items-center justify-center text-xs font-bold">
+                                {Math.round(metrics.optimized.cai * 100)}%
+                            </span>
+                        </div>
+                        <span className="text-xs text-cyan-400">CAI Score</span>
+                    </div>
+
+                    <div className="flex flex-col items-center">
+                        <div className="relative w-16 h-16 mb-2">
+                            {/* Radial Chart - GC */}
+                            <div className="w-16 h-16 rounded-full border-4 border-gray-700"></div>
+                            <div
+                                className="absolute top-0 left-0 w-16 h-16 rounded-full border-4 border-green-400 border-t-transparent"
+                                style={{
+                                    // GC: 0 to 100% scale * 360 degrees
+                                    transform: `rotate(${(metrics.optimized.gc / 100) * 360}deg)`,
+                                    transition: 'transform 1s ease-out'
+                                }}
+                            ></div>
+                            <span className="absolute inset-0 flex items-center justify-center text-xs font-bold">
+                                {metrics.optimized.gc.toFixed(0)}%
+                            </span>
+                        </div>
+                        <span className="text-xs text-green-400">GC Content</span>
+                    </div>
+                </div>
+
+                {/* Codon Frequency Chart */}
+                <div className="mt-6">
+                    <h3 className="text-sm font-semibold text-purple-400 mb-3">Codon Usage (Top 6)</h3>
+                    <div className="h-32">
+                        <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={codonData}>
+                                <CartesianGrid strokeDasharray="3 3" stroke="#374151" />
+                                <XAxis dataKey="codon" tick={{ fontSize: 10, fill: '#9CA3AF' }} />
+                                <YAxis tick={{ fontSize: 10, fill: '#9CA3AF' }} />
+                                <Bar dataKey="frequency" fill="#ef4444" opacity={0.7} name="Original" />
+                                <Bar dataKey="optimal" fill="#00f3ff" opacity={0.9} name="Optimized" />
+                            </BarChart>
+                        </ResponsiveContainer>
+                    </div>
+
+                </div>
+            </div>
+
+            {/* 3D Visualization Chamber */}
+            ---
+            <div className="glass-panel p-4 space-y-3 animate-fade-in">
+                <div className="flex items-center justify-between">
+                    <h2 className="font-heading text-lg font-semibold text-blue-400">
+                        Visualization Chamber 🔬
+                    </h2>
+                    <div className="flex gap-2">
+                        <Button
+                            size="sm"
+                            className="btn-secondary p-2"
+                            onClick={handleToggleRotation}
+                        >
+                            <RotateCcw className="w-3 h-3" />
+                        </Button>
+                        <Button
+                            size="sm"
+                            className="btn-secondary p-2"
+                            onClick={handleZoomIn}
+                        >
+                            <ZoomIn className="w-3 h-3" />
+                        </Button>
+                        <Button
+                            size="sm"
+                            className="btn-secondary p-2"
+                            onClick={handleZoomOut}
+                        >
+                            <ZoomOut className="w-3 h-3" />
+                        </Button>
+                        <Button
+                            size="sm"
+                            className="btn-secondary p-2"
+                            onClick={() => setView3D(!view3D)}
+                        >
+                            <Eye className="w-3 h-3" />
+                        </Button>
+                    </div>
+                </div>
+
+                {/* 3D DNA Helix Visualization Container */}
+                <div className="relative h-48 bg-gradient-to-br from-blue-900/20 to-purple-900/20 rounded-lg overflow-hidden">
+                    <div className="absolute inset-0 flex items-center justify-center">
+                        {view3D ? (
+                            <DNAVisualization
+                                ref={dnaRef}
+                                optimizedSequence={optimizedSequence}
+                            />
+                        ) : (
+                            <div className="w-full h-full flex items-center justify-center">
+                                <div className="text-center">
+                                    <div className="w-24 h-24 bg-gradient-to-br from-green-400/20 to-blue-400/20 rounded-full flex items-center justify-center mb-4 glow-green">
+                                        <span className="text-2xl">🧬</span>
+                                    </div>
+                                    <p className="text-xs text-green-400">mRNA Secondary Structure</p>
+                                    <p className="text-xs text-muted-foreground">Folding prediction</p>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+
+
+                    {/* Optimization Highlights */}
+                    <div className="absolute top-2 left-2">
+                        <div className="bg-cyan-500/20 backdrop-blur-sm rounded px-2 py-1">
+                            <span className="text-xs text-cyan-400">
+                                {optimizationStats.optimizedCodons} codons optimized
+                            </span>
+                        </div>
+                    </div>
+                </div>
+                <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-green-400">Expression Prediction</h3>
+                    <div className="flex gap-4">
+                        <div className="flex-1">
+                            <div className="flex justify-between text-xs mb-1">
+                                <span>Original</span>
+                                <span>{optimizationStats.expressionOriginal.toFixed(1)}x</span>
+                            </div>
+                            <div className="w-full bg-gray-700 rounded-full h-2">
+                                <div
+                                    className="bg-red-500 h-2 rounded-full transition-all duration-1000 ease-out"
+                                    style={{ width: `${Math.min(100, (optimizationStats.expressionOriginal / 10) * 100)}%` }}
+                                ></div>
+                            </div>
+                        </div>
+                        <div className="flex-1">
+                            <div className="flex justify-between text-xs mb-1">
+                                <span>Optimized</span>
+                                <span>{optimizationStats.expressionOptimized.toFixed(1)}x</span>
+                            </div>
+                            <div className="w-full bg-gray-700 rounded-full h-2">
+                                <div
+                                    className="bg-gradient-to-r from-green-400 to-cyan-400 h-2 rounded-full transition-all duration-1000 ease-out"
+                                    style={{ width: `${Math.min(100, (optimizationStats.expressionOptimized / 10) * 100)}%` }}
+                                ></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {/* Optimization Summary Pie Chart */}
+                <div className="h-24">
+                    <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                            <Pie
+                                data={pieData}
+                                cx="50%"
+                                cy="50%"
+                                innerRadius={20}
+                                outerRadius={40}
+                                dataKey="value"
+                            >
+                                {pieData.map((entry, index) => (
+                                    <Cell key={`cell-${index}`} fill={entry.color} />
+                                ))}
+                            </Pie>
+                        </PieChart>
+                    </ResponsiveContainer>
+                </div>
+            </div>
+        </div>
+    );
+};
